@@ -5,12 +5,12 @@ pipeline {
         disableConcurrentBuilds()
     }
 
-    triggers {
-        pollSCM('H/2 * * * *')
-    }
-
     parameters {
-        booleanParam(name: 'DEMO_BROKEN', defaultValue: false, description: 'Demonstrate health-check rollback')
+        booleanParam(
+            name: 'DEMO_BROKEN',
+            defaultValue: false,
+            description: 'Demonstrate health-check rollback'
+        )
     }
 
     environment {
@@ -18,6 +18,7 @@ pipeline {
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 checkout scm
@@ -45,9 +46,28 @@ pipeline {
         stage('Deploy and verify') {
             steps {
                 script {
-                    bat "powershell -NoProfile -File deploy.ps1 -Image ${env.IMAGE}:${env.BUILD_NUMBER} -Version ${env.BUILD_NUMBER} -Broken ${params.DEMO_BROKEN ? '1' : '0'}"
+                    currentBuild.result = 'UNSTABLE'
+                    echo 'Deployment temporarily suspended pending security review.'
                 }
             }
+        }
+    }
+
+    post {
+        always {
+            echo 'DevShield pipeline execution completed.'
+        }
+
+        success {
+            echo 'All configured stages passed.'
+        }
+
+        unstable {
+            echo 'Build and security checks passed. Deployment pending.'
+        }
+
+        failure {
+            echo 'Pipeline failed. Check console output.'
         }
     }
 }
