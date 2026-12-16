@@ -10,7 +10,13 @@ pipeline {
         booleanParam(
             name: 'DEMO_BROKEN',
             defaultValue: false,
-            description: 'Demonstrate rejection of unhealthy deployment'
+            description: 'Demonstrate unhealthy candidate rejection'
+        )
+
+        booleanParam(
+            name: 'DEMO_ROLLBACK',
+            defaultValue: false,
+            description: 'Demonstrate automatic rollback'
         )
     }
 
@@ -19,6 +25,7 @@ pipeline {
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 checkout scm
@@ -59,6 +66,8 @@ pipeline {
                                     returnStdout: true
                                 ).trim()
 
+                                echo "Candidate health: ${health}"
+
                                 if (health == 'unhealthy') {
                                     error('Candidate unhealthy. Existing application preserved.')
                                 }
@@ -66,8 +75,14 @@ pipeline {
                                 return health == 'healthy'
                             }
                         }
+
+                        echo 'Candidate validation successful.'
+
                     } finally {
-                        bat(returnStatus: true, script: "docker rm -f ${candidate}")
+                        bat(
+                            returnStatus: true,
+                            script: "docker rm -f ${candidate}"
+                        )
                     }
                 }
             }
@@ -77,15 +92,51 @@ pipeline {
             steps {
                 script {
                     def previous = "devshield-previous-${env.BUILD_NUMBER}"
+                    def broken = params.DEMO_ROLLBACK ? '1' : '0'
 
                     bat "docker rename devshield-app ${previous}"
 
                     try {
                         bat "docker stop ${previous}"
 
-                        bat "docker run -d --name devshield-app --restart unless-stopped -p 8090:8000 -e APP_VERSION=${env.BUILD_NUMBER} ${env.IMAGE}:${env.BUILD_NUMBER}"
+                        bat "docker run -d --name devshield-app --restart unless-stopped -p 8090:8000 -e APP_VERSION=${env.BUILD_NUMBER} -e BROKEN=${broken} ${env.IMAGE}:${env.BUILD_NUMBER}"
 
                         timeout(time: 60, unit: 'SECONDS') {
+                            waitUntil {
+                                def health = bat(
+                                    script: '@docker inspect --format "{{.State.Health.Status}}" devshield-app',
+                                    returnStdout: true
+                                ).trim()
+
+                                echo "Deployment health: ${health}"
+
+                                if (health == 'unhealthy') {
+                                    error('New deployment is unhealthy.')
+                                }
+
+                                if (health == 'healthy') {
+                                    return bat(
+                                        returnStatus: true,
+                                        script: 'curl.exe --fail --silent --max-time 3 http://localhost:8090/health'
+                                    ) == 0
+                                }
+
+                                return false
+                            }
+                        }
+
+                    } catch (err) {
+                        echo 'Deployment failed. Automatic rollback initiated.'
+
+                        bat(
+                            returnStatus: true,
+                            script: 'docker rm -f devshield-app'
+                        )
+
+                        bat "docker rename ${previous} devshield-app"
+                        bat 'docker start devshield-app'
+
+                        timeout(time: 30, unit: 'SECONDS') {
                             waitUntil {
                                 return bat(
                                     returnStatus: true,
@@ -93,17 +144,15 @@ pipeline {
                                 ) == 0
                             }
                         }
-                    } catch (err) {
-                        echo 'Deployment failed. Restoring previous container.'
 
-                        bat(returnStatus: true, script: 'docker rm -f devshield-app')
-                        bat "docker rename ${previous} devshield-app"
-                        bat 'docker start devshield-app'
+                        echo 'ROLLBACK SUCCESSFUL.'
+                        echo 'Previous stable application restored.'
 
                         throw err
                     }
 
                     bat "docker rm ${previous}"
+
                     echo 'Deployment successful.'
                 }
             }
