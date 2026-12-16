@@ -3,13 +3,14 @@ pipeline {
 
     options {
         disableConcurrentBuilds()
+        skipDefaultCheckout()
     }
 
     parameters {
         booleanParam(
             name: 'DEMO_BROKEN',
             defaultValue: false,
-            description: 'Demonstrate health-check rollback'
+            description: 'Demonstrate rejection of unhealthy deployment'
         )
     }
 
@@ -18,7 +19,6 @@ pipeline {
     }
 
     stages {
-
         stage('Checkout') {
             steps {
                 checkout scm
@@ -43,31 +43,84 @@ pipeline {
             }
         }
 
+        stage('Validate candidate') {
+            steps {
+                script {
+                    def broken = params.DEMO_BROKEN ? '1' : '0'
+                    def candidate = "devshield-candidate-${env.BUILD_NUMBER}"
+
+                    try {
+                        bat "docker run -d --name ${candidate} -e BROKEN=${broken} ${env.IMAGE}:${env.BUILD_NUMBER}"
+
+                        timeout(time: 60, unit: 'SECONDS') {
+                            waitUntil {
+                                def health = bat(
+                                    script: "@docker inspect --format \"{{.State.Health.Status}}\" ${candidate}",
+                                    returnStdout: true
+                                ).trim()
+
+                                if (health == 'unhealthy') {
+                                    error('Candidate unhealthy. Existing application preserved.')
+                                }
+
+                                return health == 'healthy'
+                            }
+                        }
+                    } finally {
+                        bat(returnStatus: true, script: "docker rm -f ${candidate}")
+                    }
+                }
+            }
+        }
+
         stage('Deploy and verify') {
             steps {
                 script {
-                    currentBuild.result = 'UNSTABLE'
-                    echo 'Deployment temporarily suspended pending security review.'
+                    def previous = "devshield-previous-${env.BUILD_NUMBER}"
+
+                    bat "docker rename devshield-app ${previous}"
+
+                    try {
+                        bat "docker stop ${previous}"
+
+                        bat "docker run -d --name devshield-app --restart unless-stopped -p 8090:8000 -e APP_VERSION=${env.BUILD_NUMBER} ${env.IMAGE}:${env.BUILD_NUMBER}"
+
+                        timeout(time: 60, unit: 'SECONDS') {
+                            waitUntil {
+                                return bat(
+                                    returnStatus: true,
+                                    script: 'curl.exe --fail --silent --max-time 3 http://localhost:8090/health'
+                                ) == 0
+                            }
+                        }
+                    } catch (err) {
+                        echo 'Deployment failed. Restoring previous container.'
+
+                        bat(returnStatus: true, script: 'docker rm -f devshield-app')
+                        bat "docker rename ${previous} devshield-app"
+                        bat 'docker start devshield-app'
+
+                        throw err
+                    }
+
+                    bat "docker rm ${previous}"
+                    echo 'Deployment successful.'
                 }
             }
         }
     }
 
     post {
-        always {
-            echo 'DevShield pipeline execution completed.'
-        }
-
         success {
-            echo 'All configured stages passed.'
-        }
-
-        unstable {
-            echo 'Build and security checks passed. Deployment pending.'
+            echo 'DevShield pipeline completed successfully.'
         }
 
         failure {
-            echo 'Pipeline failed. Check console output.'
+            echo 'Pipeline failed. Check deployment and security logs.'
+        }
+
+        always {
+            echo 'Pipeline execution completed.'
         }
     }
 }
